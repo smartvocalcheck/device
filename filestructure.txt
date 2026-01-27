@@ -1,0 +1,8 @@
+|-- .gitignore
+|-- device
+    |-- device.ino
+|-- esp32_s3_cyd
+    |-- esp32_s3_cyd.ino
+|-- LICENSE
+|-- nano
+|-- README.md
