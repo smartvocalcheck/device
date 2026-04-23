@@ -16,11 +16,6 @@
   ✅ Adds temporary boolean RESET_SETTINGS_JSON_ON_BOOT
      - If true: delete /settings.json and recreate from DEFAULT_SETTINGS_JSON on boot
      - If false: ignore (normal behavior)
-
-  NEW (your request):
-  ✅ Backup WiFi credentials list (array)
-  ✅ Connect tries primary first, then rotates through backups until connected
-  ✅ If API/upload fails due to WiFi/connectivity, reconnect + rotate, then return to START screen
 */
 
 #include <Arduino.h>
@@ -35,7 +30,7 @@
 #include "driver/i2s_std.h"
 #include "esp32-hal-ledc.h"
 
-/* ===================== CONFIG ===================== */
+/* ===================== CONFIG ===================== */a
 static const int LINK_TX = 17; // S3 TX -> CYD RX
 static const int LINK_RX = 18; // S3 RX <- CYD TX
 static const uint32_t LINK_BAUD = 115200;
@@ -78,26 +73,7 @@ static const bool USE_RAW_UPLOAD = false; // false=multipart (/analyze), true=ra
 // ✅ TEMP: set to true once to reset /settings.json from DEFAULT_SETTINGS_JSON
 static const bool RESET_SETTINGS_JSON_ON_BOOT = false;
 
-/* ===================== BACKUP WIFI LIST (NEW) ===================== */
-struct WifiCred {
-  const char* ssid;
-  const char* pass;
-};
-
-// ✅ EDIT THESE: add your backup networks here
-static const WifiCred BACKUP_WIFI_LIST[] = {
-  { "ErwinHotspot", "12345678" },
-  { "OfficeWiFi",   "officepass" },
-  { "HomeWiFi",     "homepass" }
-};
-static const int BACKUP_WIFI_COUNT = (int)(sizeof(BACKUP_WIFI_LIST) / sizeof(BACKUP_WIFI_LIST[0]));
-
-// Round-robin pointer for backups
-static int backupWifiRotateIndex = 0;
-// track last connected SSID (optional debug/UI)
-static String currentConnectedSsid = "";
-
-/* ===================== Timeouts ===================== */
+// Timeouts
 static const uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
 static const uint32_t WAIT_FIRST_BYTE_MS      = 120000;
 static const uint32_t HTTP_LINE_TIMEOUT_MS    = 120000;
@@ -332,66 +308,20 @@ static bool loadSettings() {
   return true;
 }
 
-/* ===================== WiFi (UPDATED: fallback rotation) ===================== */
-static bool connectWiFiWithCreds(const char* ssid, const char* pass, uint32_t timeoutMs) {
+/* ===================== WiFi ===================== */
+static bool connectWiFi(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
 
-  WiFi.begin(ssid, pass);
-
+  WiFi.begin(settings.wifi_ssid.c_str(), settings.wifi_pass.c_str());
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
     linkPoll();
     buzzerTick();
     delay(150);
   }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    currentConnectedSsid = String(ssid);
-    Serial.printf("[WIFI] Connected SSID=%s IP=%s\n", ssid, WiFi.localIP().toString().c_str());
-    return true;
-  }
-  return false;
-}
-
-static void wifiHardDisconnect() {
-  WiFi.disconnect(true /*wifioff*/);
-  delay(200);
-  WiFi.mode(WIFI_OFF);
-  delay(120);
-}
-
-static bool connectWiFiWithFallback(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
-  // 1) Try primary from settings.json first (always)
-  if (settings.wifi_ssid.length()) {
-    Serial.printf("[WIFI] Try primary: %s\n", settings.wifi_ssid.c_str());
-    if (connectWiFiWithCreds(settings.wifi_ssid.c_str(), settings.wifi_pass.c_str(), timeoutMs)) return true;
-  }
-
-  // 2) If primary fails, rotate through backups (round-robin start)
-  if (BACKUP_WIFI_COUNT <= 0) return false;
-
-  int startIdx = backupWifiRotateIndex;
-  for (int k = 0; k < BACKUP_WIFI_COUNT; k++) {
-    int i = (startIdx + k) % BACKUP_WIFI_COUNT;
-    Serial.printf("[WIFI] Try backup[%d]: %s\n", i, BACKUP_WIFI_LIST[i].ssid);
-
-    if (connectWiFiWithCreds(BACKUP_WIFI_LIST[i].ssid, BACKUP_WIFI_LIST[i].pass, timeoutMs)) {
-      // next time start after this one (rotation)
-      backupWifiRotateIndex = (i + 1) % BACKUP_WIFI_COUNT;
-      return true;
-    }
-  }
-
-  // rotate anyway (so next reconnect starts from next network)
-  backupWifiRotateIndex = (backupWifiRotateIndex + 1) % BACKUP_WIFI_COUNT;
-  return false;
-}
-
-// Backward-compat wrapper (your original calls)
-static bool connectWiFi(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
-  return connectWiFiWithFallback(timeoutMs);
+  return WiFi.status() == WL_CONNECTED;
 }
 
 /* ===================== WAV ===================== */
@@ -485,6 +415,7 @@ static void showProcessingUI(const String& statusLine = "Uploading...") {
 static void showFeedbackUI(int score, const String& msg) {
   ui_scr("FEEDBACK");
   ui_set("SCORE", String(score));
+  // ✅ IMPORTANT: DO NOT send long msg via SET:MSG
   ui_msg_chunked(msg);
 }
 
@@ -492,6 +423,7 @@ static void showErrorUI(const String& title, const String& msg) {
   ui_scr("ERROR");
   ui_set("SCORE", "");
   ui_set("TITLE", title);
+  // ✅ IMPORTANT: DO NOT send long msg via SET:MSG
   ui_msg_chunked(msg);
 }
 
@@ -550,9 +482,10 @@ static String trimLeadingSpaces(const String& s) {
 static bool parseJsonScoreMessage(const String& body, int& outScore, String& outMsg) {
   String b = trimLeadingSpaces(body);
 
+  // ✅ size document based on incoming JSON length
   size_t cap = b.length() + 1024;
   if (cap < 2048) cap = 2048;
-  if (cap > 20000) cap = 20000;
+  if (cap > 20000) cap = 20000; // clamp
 
   DynamicJsonDocument doc(cap);
   DeserializationError err = deserializeJson(doc, b);
@@ -649,6 +582,7 @@ static bool readHttpBodyChunked(WiFiClient& c, String& outBody, uint32_t timeout
     }
     if (remaining != 0) return false;
 
+    // consume CRLF
     uint32_t t0 = millis();
     while (!c.available() && (millis() - t0) < timeoutMs) { linkPoll(); buzzerTick(); delay(1); }
     if (c.available()) (void)c.read();
@@ -941,37 +875,6 @@ static bool uploadWavRawBytes(const char* filePath, const String& url,
   return true;
 }
 
-/* ===================== NEW: Decide if failure is connectivity-related ===================== */
-static bool isConnectivityFail(const String& failA, const String& failB) {
-  String a = failA; a.toLowerCase();
-  String b = failB; b.toLowerCase();
-
-  if (a.indexOf("wifi") >= 0) return true;
-  if (a.indexOf("connect fail") >= 0) return true;
-  if (a.indexOf("resp fail") >= 0) return true;
-  if (b.indexOf("conn lost") >= 0) return true;
-  if (b.indexOf("socket") >= 0) return true;
-  if (b.indexOf("no status") >= 0) return true;
-
-  return false;
-}
-
-static bool reconnectRotateAndRecoverToStart() {
-  showProcessingUI("Reconnecting WiFi...");
-  wifiHardDisconnect();
-
-  // rotate + try again
-  bool ok = connectWiFiWithFallback(WIFI_CONNECT_TIMEOUT_MS);
-
-  if (ok) {
-    // once connected: go back to START screen
-    state = STATE_START;
-    showStartUI("Ready");
-    return true;
-  }
-  return false;
-}
-
 /* ===================== Recording loop ===================== */
 static void recordLoop() {
   if (!isRecording) return;
@@ -1093,6 +996,7 @@ static void doBootOnce() {
 
   showBootUI("Load settings...");
 
+  // ✅ TEMP: Reset settings.json from default if enabled
   if (RESET_SETTINGS_JSON_ON_BOOT) {
     showBootUI("Reset settings.json...");
     resetSettingsJsonFromDefault();
@@ -1229,17 +1133,8 @@ void loop() {
         showFeedbackUI(score, msg);
         buzzerPlayGoodJob();
       } else {
-        // ✅ NEW: If failure looks like connectivity, rotate + reconnect, then return to START
-        if (isConnectivityFail(failA, failB)) {
-          bool recovered = reconnectRotateAndRecoverToStart();
-          if (!recovered) {
-            state = STATE_ERROR;
-            showErrorUI("WIFI FAIL", "All WiFi networks failed");
-          }
-        } else {
-          state = STATE_ERROR;
-          showErrorUI("API FAIL", failA + " | " + failB);
-        }
+        state = STATE_ERROR;
+        showErrorUI("API FAIL", failA + " | " + failB);
       }
     }
 
